@@ -1,6 +1,6 @@
 {
   "name": "@nijaru/pi-usage",
-  "version": "0.0.9",
+  "version": "0.0.10",
   "type": "module",
   "description": "Compact provider quota and balance reporting for Pi.",
   "keywords": [

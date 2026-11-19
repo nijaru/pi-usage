@@ -12,6 +12,8 @@ type Report = { codex: CodexUsage } | { balance: ProviderReport };
 interface Cached { identity: string; fetchedAt: number; report: Report; stale?: boolean; }
 interface Credential { identity: string; token: string; accountId?: string; creditsKey?: string; config: ResolvedUsageConfig; }
 const supported = (provider: string) => provider === "openai-codex" || isBalanceProvider(provider);
+// RPC clients can have a UI too, but background polling belongs to the interactive TUI.
+const canPoll = (ctx: ExtensionContext) => ctx.mode === "tui" && ctx.hasUI;
 const status = (report: Report, stale = false) => {
 	const text = "codex" in report ? formatUsageStatus(report.codex) : formatBalanceStatus(report.balance);
 	// A short left marker survives Pi's right-side footer truncation.
@@ -139,7 +141,7 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 
 	async function refresh(ctx: ExtensionContext): Promise<void> {
 		const model = ctx.model, owner = generation;
-		if (!ctx.hasUI || !model || !supported(model.provider)) return;
+		if (!canPoll(ctx) || !model || !supported(model.provider)) return;
 		const config = readConfig(ctx);
 		if (!config.enabled) { if (active) stop(ctx); return; }
 		// Enabling the extension at runtime starts polling even without a
@@ -185,8 +187,9 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 	}
 	function start(ctx: ExtensionContext): void {
 		stop(ctx);
+		if (!canPoll(ctx)) return;
 		const config = readConfig(ctx);
-		if (!config.enabled || !ctx.hasUI || !ctx.model || !supported(ctx.model.provider)) return;
+		if (!config.enabled || !ctx.model || !supported(ctx.model.provider)) return;
 		active = true;
 		schedule(ctx);
 		void refresh(ctx);

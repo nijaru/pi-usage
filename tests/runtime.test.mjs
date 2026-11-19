@@ -18,7 +18,7 @@ const codex={provider:'openai-codex',id:'gpt',baseUrl:'https://chatgpt.com/backe
 function fixture(t, models=[deepseek]) {
   const hooks=new Map(),commands=new Map(),statuses=[],notifications=[],notificationTypes=[];
   let key='key-a';
-  const ctx={model:models[0],hasUI:true,cwd:'/tmp',isProjectTrusted:()=>true,ui:{setStatus:(_key,value)=>statuses.push(value),notify:(value,type)=>{notifications.push(value);notificationTypes.push(type);}},modelRegistry:{getAvailable:()=>models,getApiKeyAndHeaders:async(model)=>({ok:true,apiKey:model.provider==='openai-codex'?token(key):key})}};
+  const ctx={model:models[0],mode:'tui',hasUI:true,cwd:'/tmp',isProjectTrusted:()=>true,ui:{setStatus:(_key,value)=>statuses.push(value),notify:(value,type)=>{notifications.push(value);notificationTypes.push(type);}},modelRegistry:{getAvailable:()=>models,getApiKeyAndHeaders:async(model)=>({ok:true,apiKey:model.provider==='openai-codex'?token(key):key})}};
   const pi={on:(key,callback)=>hooks.set(key,callback),registerCommand:(key,command)=>commands.set(key,command)};
   let config={enabled:true,pollIntervalMs:60000,requestTimeoutMs:10000,usageUrl:DEFAULT_USAGE_URL};
   registerUsage(pi,()=>config);
@@ -165,6 +165,27 @@ test('disabled/headless sessions do not poll',async t=>{
   const f=fixture(t);let calls=0;globalThis.fetch=async()=>{calls++;return balance();};
   f.config({enabled:false});await f.hooks.get('session_start')({},f.ctx);await tick();assert.equal(calls,0);
   f.config({enabled:true});f.ctx.hasUI=false;await f.hooks.get('session_start')({},f.ctx);await tick();assert.equal(calls,0);
+});
+test('RPC UI supports explicit /usage but does not automatically poll', async t => {
+  const f = fixture(t);
+  f.ctx.mode = 'rpc';
+  t.mock.timers.enable({apis:['setTimeout', 'Date'], now:Date.now()});
+  const drain = () => new Promise(resolve => setImmediate(resolve));
+  const resolveAuth = f.ctx.modelRegistry.getApiKeyAndHeaders;
+  let lookups = 0, calls = 0;
+  f.ctx.modelRegistry.getApiKeyAndHeaders = model => { lookups++; return resolveAuth(model); };
+  globalThis.fetch = async () => { calls++; return balance(); };
+  for (const event of ['session_start', 'model_select', 'agent_settled']) {
+    await f.hooks.get(event)({}, f.ctx); await drain();
+  }
+  t.mock.timers.tick(60000); await drain();
+  assert.equal(lookups, 0);
+  assert.equal(calls, 0);
+  await f.commands.get('usage').handler('', f.ctx);
+  assert.equal(calls, 1);
+  assert.match(f.notifications.at(-1), /deepseek.*\$12\.00/);
+  t.mock.timers.tick(60000); await drain();
+  assert.equal(calls, 1);
 });
 test('/usage all is explicit and limits concurrent provider queries to two',async t=>{
   const models=[deepseek,{provider:'openrouter',id:'x',baseUrl:'https://openrouter.ai/api/v1'},{provider:'vercel-ai-gateway',id:'x',baseUrl:'https://ai-gateway.vercel.sh/v1'}];
