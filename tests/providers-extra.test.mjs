@@ -37,6 +37,17 @@ test("Kimi does not invent usage for a window whose detail is missing", () => {
   assert.doesNotMatch(formatBalanceStatus(result), /5h/);
 });
 
+test("Kimi rejects malformed numeric quota fields instead of coercing them", () => {
+  const result = parseKimi({
+    usage: { used: null, limit: 100 },
+    limits: [
+      { window: { duration: true, timeUnit: "TIME_UNIT_HOUR" }, detail: { used: 0, limit: 100 } },
+      { window: { duration: "5", timeUnit: "TIME_UNIT_HOUR" }, detail: { used: "10", limit: "100" } },
+    ],
+  });
+  assert.equal(result.status, "kimi 90% 5h");
+});
+
 test("OpenCode keeps returned windows as remaining percentages", () => {
   const result = parseOpenCode({ usage: { rolling: { status: "ok", percent: 10 }, weekly: { status: "rate-limited", percent: 100 } } });
   assert.match(result.status, /90% rolling/);
@@ -68,11 +79,21 @@ test("Z.AI does not invent five-hour duration when metadata is missing", () => {
   assert.doesNotMatch(result.status, /5h/);
 });
 
-test("Z.AI error codes are sanitized before they reach the UI", () => {
+test("Z.AI uses reported percentages when raw weekly counters are malformed", () => {
+  const result = parseZai("zai", { data: { limits: [
+    { type: "CREDIT_LIMIT", unit: 6, currentValue: null, usage: 100, percentage: 20 },
+    { type: "TIME_LIMIT", currentValue: false, usage: 10 },
+  ] } });
+  assert.equal(result.status, "zai 80% wk");
+  assert.deepEqual(result.lines, ["weekly: 80% left"]);
+});
+
+test("Z.AI does not display unrecognized backend error codes", () => {
   assert.throws(
     () => parseZai("zai", { code: "1113\u001b[2Jwiped", data: {} }),
-    (error) => error.message.includes("1113") && !error.message.includes("\u001b"),
+    { message: "Z.AI usage API failed" },
   );
+  assert.throws(() => parseZai("zai", { code: 1113 }), /balance or resource package unavailable/);
 });
 
 test("Z.AI reset sentinels and out-of-range values are omitted", () => {

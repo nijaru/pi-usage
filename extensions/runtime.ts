@@ -114,6 +114,9 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 				}
 				controller.signal.throwIfAborted();
 				const current = await credential(ctx, model);
+				// Revalidation is asynchronous too: the deadline or a newer request
+				// may have retired this result while authentication was pending.
+				controller.signal.throwIfAborted();
 				if (owner !== generation || current.identity !== auth.identity) {
 					// The same account may already have a fresh result in a newer
 					// session. Identity alone does not authorize stale cleanup.
@@ -125,7 +128,7 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 				if (cache.size > 32) cache.delete(cache.keys().next().value!);
 				return value;
 			} catch (error) {
-				if (owner === generation && cache.get(model.provider)?.identity === auth.identity) {
+				if (owner === generation && requests.get(model.provider)?.controller === controller && cache.get(model.provider)?.identity === auth.identity) {
 					const value = cache.get(model.provider)!;
 					value.stale = true;
 				}
@@ -255,7 +258,7 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 	});
 	pi.on("session_start", async (_event, ctx) => { start(ctx); });
 	pi.on("model_select", async (_event, ctx) => { start(ctx); });
-	// Pi 0.87 defers runs requested by other settled handlers until every handler
+	// Pi defers runs requested by other settled handlers until every handler
 	// finishes, so awaiting a network refresh here would delay their continuations.
 	pi.on("agent_settled", (_event, ctx) => { void refresh(ctx); });
 	pi.on("session_shutdown", async (_event, ctx) => { stop(ctx); });

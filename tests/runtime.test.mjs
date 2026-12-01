@@ -122,6 +122,31 @@ test('a retired query cannot delete a newer same-account balance', async t => {
   assert.match(f.statuses.at(-1), /99\.00/);
 });
 
+test('a request that expires during credential revalidation cannot publish', async t => {
+  const f = fixture(t);
+  t.mock.timers.enable({apis:['setTimeout', 'Date'], now:Date.now()});
+  const drain = () => new Promise(resolve => setImmediate(resolve));
+  let release, lookups = 0;
+  f.config({requestTimeoutMs:1000});
+  f.ctx.modelRegistry.getApiKeyAndHeaders = async () => {
+    if (++lookups === 2) await new Promise(resolve => { release = resolve; });
+    return {ok:true,apiKey:'key-a'};
+  };
+  // Start the credential recheck after the request timer, so only the
+  // request deadline has fired when authentication returns successfully.
+  let finishFetch;
+  globalThis.fetch = () => new Promise(resolve => { finishFetch = () => resolve(balance('99.00')); });
+  const command = f.commands.get('usage').handler('', f.ctx);
+  await drain();
+  t.mock.timers.tick(500);
+  finishFetch(); await drain();
+  assert.equal(typeof release, 'function');
+  t.mock.timers.tick(500);
+  release(); await command;
+  assert.equal(f.statuses.some(value => value?.includes('99.00')), false);
+  assert.deepEqual(f.notificationTypes, ['error']);
+});
+
 test('a retired timer cannot replace the new model polling loop', async t => {
   const f = fixture(t, [deepseek, codex]);
   t.mock.timers.enable({apis:['setTimeout', 'Date'], now:Date.now()});

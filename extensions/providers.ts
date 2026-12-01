@@ -130,9 +130,13 @@ function cleanLabel(value: unknown, fallback: string): string {
 	// oxlint-disable-next-line no-control-regex
 	return typeof value === "string" && value.trim() ? value.replace(/[\x00-\x1f\x7f-\x9f]/g, "").slice(0, 80) : fallback;
 }
-function percent(value: unknown): number | undefined {
+function nonnegativeNumber(value: unknown): number | undefined {
 	const number = typeof value === "number" ? value : typeof value === "string" && value.trim() ? Number(value) : NaN;
-	return Number.isFinite(number) && number >= 0 && number <= 100 ? number : undefined;
+	return Number.isFinite(number) && number >= 0 ? number : undefined;
+}
+function percent(value: unknown): number | undefined {
+	const number = nonnegativeNumber(value);
+	return number !== undefined && number <= 100 ? number : undefined;
 }
 const ISO_RESET = /^\d{4}-\d{2}-\d{2}(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:?\d{2}))?$/;
 
@@ -255,10 +259,11 @@ function fixedPointMajor(value: unknown): string | undefined {
 }
 function windowMinutes(value: unknown): number | undefined {
 	if (!object(value)) return undefined;
-	const duration = Number(value.duration);
-	if (!Number.isSafeInteger(duration) || duration <= 0) return undefined;
-	const factor = value.timeUnit === "TIME_UNIT_MINUTE" ? 1 : value.timeUnit === "TIME_UNIT_HOUR" ? 60 : value.timeUnit === "TIME_UNIT_DAY" ? 1440 : value.timeUnit === "TIME_UNIT_WEEK" ? 10080 : undefined;
-	return factor ? duration * factor : undefined;
+	const duration = nonnegativeNumber(value.duration);
+	if (!duration || !Number.isSafeInteger(duration)) return undefined;
+	const factor = value.timeUnit === "TIME_UNIT_MINUTE" ? 1 : value.timeUnit === "TIME_UNIT_HOUR" ? 60 : value.timeUnit === "TIME_UNIT_DAY" ? 1440 : value.timeUnit === "TIME_UNIT_WEEK" ? 10080 : 0;
+	const minutes = duration * factor;
+	return minutes && Number.isSafeInteger(minutes) ? minutes : undefined;
 }
 function shortWindow(minutes: number): string {
 	if (minutes === 10080) return "wk";
@@ -274,8 +279,8 @@ export function parseKimi(payload: unknown): ProviderReport {
 	const buckets: Array<{ minutes: number; remaining: number; reset?: string; label: string }> = [];
 	const addRow = (raw: unknown, minutes: number, label: string) => {
 		if (!object(raw)) return;
-		const used = Number(raw.used), limit = Number(raw.limit);
-		if (!Number.isSafeInteger(used) || used < 0 || !Number.isSafeInteger(limit) || limit <= 0) return;
+		const used = nonnegativeNumber(raw.used), limit = nonnegativeNumber(raw.limit);
+		if (used === undefined || !limit || !Number.isSafeInteger(used) || !Number.isSafeInteger(limit)) return;
 		const remaining = Math.max(0, 100 - (used / limit) * 100);
 		buckets.push({ minutes, remaining, reset: resetText(raw.resetTime), label });
 	};
@@ -331,30 +336,30 @@ export function parseZai(provider: string, payload: unknown): ProviderReport {
 	const root = requireObject(payload);
 	const code = root.code;
 	if (code !== undefined && code !== 0 && code !== "0" && code !== 200 && code !== "200") {
-		if (String(code) === "1113") throw new Error("Z.AI balance or resource package unavailable");
-		if (String(code) === "1309") throw new Error("Z.AI GLM Coding Plan expired");
-		throw new Error(`Z.AI usage API failed (${cleanLabel(String(code), "unknown")})`);
+		if (code === 1113 || code === "1113") throw new Error("Z.AI balance or resource package unavailable");
+		if (code === 1309 || code === "1309") throw new Error("Z.AI GLM Coding Plan expired");
+		throw new Error("Z.AI usage API failed");
 	}
 	const data = requireObject(root.data);
 	if (!Array.isArray(data.limits)) throw new Error("Z.AI returned no quota limits");
 	const result = report(provider, "quota"), parts: string[] = [];
 	for (const raw of data.limits) {
 		if (!object(raw)) continue;
-		const unit = Number(raw.unit), type = raw.type;
+		const unit = nonnegativeNumber(raw.unit), type = raw.type;
 		if (type === "TIME_LIMIT") {
-			const used = Number(raw.currentValue), limit = Number(raw.usage);
-			if (Number.isFinite(used) && Number.isFinite(limit) && limit >= 0) result.lines.push(`MCP monthly: ${Math.max(0, limit-used)}/${limit} left`);
+			const used = nonnegativeNumber(raw.currentValue), limit = nonnegativeNumber(raw.usage);
+			if (used !== undefined && limit !== undefined) result.lines.push(`MCP monthly: ${Math.max(0, limit-used)}/${limit} left`);
 			continue;
 		}
 		if (type !== "TOKENS_LIMIT" && type !== "CREDIT_LIMIT") continue;
 		if (unit === 3) {
 			const used = percent(raw.percentage); if (used === undefined) continue;
-			const hours = Number(raw.number), label = Number.isFinite(hours) && hours > 0 ? `${hours}h` : "rolling";
+			const hours = nonnegativeNumber(raw.number), label = hours ? `${hours}h` : "rolling";
 			const reset = resetText(raw.nextResetTime);
 			const left = Math.max(0, 100-used); parts.push(`${left.toFixed(0)}% ${label}`); result.lines.push(`${label}: ${left.toFixed(0)}% left${reset ? ` · resets ${reset}` : ""}`);
 		} else if (unit === 6) {
-			const usedCount = Number(raw.currentValue), limitCount = Number(raw.usage);
-			if (Number.isFinite(usedCount) && Number.isFinite(limitCount) && limitCount > 0) {
+			const usedCount = nonnegativeNumber(raw.currentValue), limitCount = nonnegativeNumber(raw.usage);
+			if (usedCount !== undefined && limitCount) {
 				const left = Math.max(0, 100 - (usedCount/limitCount)*100); parts.push(`${left.toFixed(0)}% wk`); result.lines.push(`weekly: ${Math.max(0,limitCount-usedCount)}/${limitCount} left`);
 			} else {
 				const used = percent(raw.percentage); if (used === undefined) continue;
