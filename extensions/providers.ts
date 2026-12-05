@@ -14,7 +14,7 @@ export interface Identity {
 export interface Amount { currency: string; value: string; label: string; }
 export interface ProviderReport {
 	provider: string;
-	kind: "balance" | "key-limit" | "quota" | "spend";
+	kind: "balance" | "key-limit" | "quota" | "spend" | "usage";
 	amounts: Amount[];
 	lines: string[];
 	status?: string;
@@ -551,7 +551,7 @@ export function formatBalanceStatus(result: ProviderReport): string {
 	}
 	if (result.status) return `${result.status}${result.available === false ? " · API unavailable" : ""}`;
 	const amounts = result.amounts.map(compactAmount);
-	const content = amounts.join(" · ") || (result.kind === "key-limit" ? "key spend only" : result.kind === "quota" ? result.lines.join(" · ") : result.kind === "spend" ? "spend unavailable" : "balance unavailable");
+	const content = amounts.join(" · ") || (result.kind === "key-limit" ? "key spend only" : result.kind === "quota" ? result.lines.join(" · ") : result.kind === "spend" ? "spend unavailable" : result.kind === "usage" ? "usage unavailable" : "balance unavailable");
 	return `${result.provider} ${content}${result.available === false ? " · API unavailable" : ""}`;
 }
 export function formatBalanceReport(result: ProviderReport): string {

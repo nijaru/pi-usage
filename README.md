@@ -1,6 +1,6 @@
 # pi-usage
 
-Show the active provider's quota, balance, allowance, or spend in Pi without opening its billing website. Codex keeps the existing compact footer for accounts that expose five-hour and weekly windows:
+Show the active provider’s quota, balance, spend, or request activity in Pi without opening its billing website. Codex keeps the existing compact footer for accounts that expose five-hour and weekly windows:
 
 ```text
 5h 82% ↻1h42m · wk 64% ↻3d6h
@@ -20,6 +20,7 @@ Reload Pi when no child jobs are running. Existing installations can use Pi's ta
 /usage                 Refresh the active provider
 /usage deepseek        Query another configured provider
 /usage openrouter      Show key usage and configured account credits
+/usage google          Show Gemini API key activity (opt-in)
 /usage all             Query supported configured providers, two at a time
 ```
 
@@ -33,6 +34,7 @@ Only the active provider is polled automatically. Other-provider reports are exp
 | --- | --- | --- |
 | `openai-codex` | Remaining quota windows and reset countdowns; known five-hour/weekly labels are duration-derived and weekly-only plans are supported. | Existing implementation/tests plus sanitized upstream response-shape checks. |
 | `deepseek` | Exact available USD/CNY balances, with granted/top-up breakdowns. | Fixture-verified. |
+| `google` | Requests recorded for the Gemini API key over 24 hours; not a quota or balance. [Requires opt-in.](#google-ai-studio-gemini-key-activity) | Fixture-tested and smoke-tested with Pi’s model registry and an authorized Google Cloud project. |
 | `openrouter` | Per-key cap and spend; account credit when a management credential is explicitly bound below. | Fixture-verified. |
 | `moonshotai`, `moonshotai-cn` | Regional available, cash, and voucher balances. | Fixture-verified. |
 | `minimax`, `minimax-cn` | Pay-as-you-go balance for `sk-api-` credentials; explicit remaining percentages for Token Plan credentials. | Fixture-verified. |
@@ -43,7 +45,7 @@ Only the active provider is polled automatically. Other-provider reports are exp
 | `baseten` | Trailing-30-day Model APIs gross usage, credits used, and net spend. This is spend, not remaining balance. | Fixture-verified. |
 | `fireworks` | Trailing-30-day rated spend from the selected billing account. This is spend, not remaining balance. | Fixture-verified; a single visible account is currently required. |
 
-No authenticated provider calls are claimed by the fixture status above. Run live smoke checks with already-authorized accounts before treating a provider as live-verified.
+Fixture verification alone does not cover live authentication or account permissions.
 
 Balances, key caps, quota, allowances, and spend are not interchangeable. The footer names monetary kinds that are not plain balances (`credit`, `cap`, `booster`, `30d spend`, `net spend`) so spend is not read as remaining balance. Currencies remain separate. A missing field, failed request, or unsupported provider is not shown as zero. Decimal strings remain exact; OpenRouter credit subtraction and provider-specific fixed-point money use integer arithmetic where needed. Old MiniMax payloads without unambiguous remaining-percentage fields are reported as unavailable rather than guessing what a usage count means.
 
@@ -94,6 +96,22 @@ Use environment-variable names in the **global user file only**:
 ```
 
 Supply both through your existing secure credential mechanism. Do not put the values in this JSON file or in Git. The binding asserts that both keys belong to the intended account; the runtime checks that the bound inference key exactly matches Pi's selected credential before using the management key. Rotating or switching to another inference key requires updating that binding. Project files cannot select a management credential. The management key is used only for the read-only credits request, never for inference or key administration.
+
+### Google AI Studio (Gemini key activity)
+
+Add this to the **global user file** (`~/.pi/agent/extensions/pi-usage.json`), with a Google Cloud account already signed in to `gcloud`:
+
+```json
+{
+  "geminiUsage": {
+    "gcloudAccount": "you@example.com"
+  }
+}
+```
+
+The account needs `apikeys.keys.lookup`, `apikeys.keys.get`, and `monitoring.timeSeries.list` on the key’s project. Verify the account with `gcloud auth list`. The extension uses [Google’s API Keys lookup](https://docs.cloud.google.com/api-keys/docs/reference/rest/v2/keys/lookupKey) to match the Gemini key Pi resolves to its project and key UID. Google’s lookup requires the key in the HTTPS query parameter; the extension sends it only to that endpoint, with redirects disabled. No key, token, or project ID belongs in the config.
+
+With a Gemini model selected, the footer can show `gemini key 24h 123 req`. `/usage google` also shows the window end time. The count includes all [Gemini API requests recorded by Cloud Monitoring](https://cloud.google.com/blog/topics/developers-practitioners/api-keys-are-open-secrets), across models and response codes, with a roughly five-minute delay. No returned data is shown as `n/a`, not zero. This is not spend, balance, or remaining quota: [Gemini rate limits are shared by keys in the same project](https://aistudio.google.com/docs/rate-limits). Vertex AI is not included.
 
 ### Fireworks accounts
 

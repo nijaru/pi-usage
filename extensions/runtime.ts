@@ -1,6 +1,7 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import type { ResolvedUsageConfig } from "./config.ts";
 import { STATUS_KEY } from "./constants.ts";
+import { fetchGeminiUsage, geminiApiKey, GEMINI_PROVIDER } from "./gemini.ts";
 import { accountIdFromAccessToken, fetchCodexUsage, formatUsageStatus, type CodexUsage } from "./usage.ts";
 import {
 	BALANCE_PROVIDERS, bearerToken, fetchBalance, fingerprint, formatBalanceReport, formatBalanceStatus,
@@ -11,7 +12,9 @@ type PiModel = NonNullable<ExtensionContext["model"]>;
 type Report = { codex: CodexUsage } | { balance: ProviderReport };
 interface Cached { identity: string; fetchedAt: number; report: Report; stale?: boolean; }
 interface Credential { identity: string; token: string; accountId?: string; creditsKey?: string; config: ResolvedUsageConfig; }
-const supported = (provider: string) => provider === "openai-codex" || isBalanceProvider(provider);
+const supported = (provider: string) => provider === "openai-codex" || provider === GEMINI_PROVIDER || isBalanceProvider(provider);
+const configured = (provider: string, config: ResolvedUsageConfig) => supported(provider) && (provider !== GEMINI_PROVIDER || !!config.geminiUsage);
+const GEMINI_SETUP = "Configure geminiUsage in your user pi-usage.json to report Gemini API key activity";
 // RPC clients can have a UI too, but background polling belongs to the interactive TUI.
 const canPoll = (ctx: ExtensionContext) => ctx.mode === "tui" && ctx.hasUI;
 const status = (report: Report, stale = false) => {
@@ -36,7 +39,7 @@ function withTimeout<T>(promise: Promise<T>, ms: number): Promise<T> {
 }
 
 /** One owner for refreshes, cancellation, identity checks, and the existing footer slot. */
-export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionContext) => ResolvedUsageConfig): void {
+export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionContext) => ResolvedUsageConfig, queryGemini = fetchGeminiUsage): void {
 	let generation = 0;
 	let active = false;
 	let timer: ReturnType<typeof setTimeout> | undefined;
@@ -82,6 +85,11 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 			if (!token || !accountId) throw new Error("Codex account unavailable");
 			return { token, accountId, config, identity: fingerprint(`${model.provider}\0${model.baseUrl}\0${auth.baseUrl ?? model.baseUrl}\0${config.usageUrl}\0${token}\0${accountId}`) };
 		}
+		if (model.provider === GEMINI_PROVIDER) {
+			if (!config.geminiUsage) throw new Error(GEMINI_SETUP);
+			const token = geminiApiKey(model, auth);
+			return { token, config, identity: fingerprint(`${model.provider}\0${model.baseUrl}\0${auth.baseUrl ?? model.baseUrl}\0${token}\0${config.geminiUsage.gcloudAccount}`) };
+		}
 		const resolved = officialIdentity(model, auth);
 		const creditsKey = resolveCreditsKey(resolved, config.openrouterCredits);
 		return { token: resolved.token, creditsKey, config, identity: fingerprint(`${resolved.fingerprint}\0${model.baseUrl}\0${auth.baseUrl ?? model.baseUrl}\0${creditsKey ?? ""}`) };
@@ -109,18 +117,19 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 				let result: Report;
 				if (model.provider === "openai-codex") {
 					result = { codex: await fetchCodexUsage({ accessToken: auth.token, accountId: auth.accountId!, usageUrl: config.usageUrl, timeoutMs: config.requestTimeoutMs, signal: controller.signal }) };
+				} else if (model.provider === GEMINI_PROVIDER) {
+					result = { balance: await queryGemini(auth.token, config.geminiUsage!, controller.signal) };
 				} else {
 					result = { balance: await fetchBalance({ provider: model.provider, model, token: auth.token, fingerprint: auth.identity }, controller.signal, undefined, auth.creditsKey) };
 				}
 				controller.signal.throwIfAborted();
-				const current = await credential(ctx, model);
+				const current = await credential(ctx, model).catch(() => undefined);
 				// Revalidation is asynchronous too: the deadline or a newer request
 				// may have retired this result while authentication was pending.
 				controller.signal.throwIfAborted();
-				if (owner !== generation || current.identity !== auth.identity) {
-					// The same account may already have a fresh result in a newer
-					// session. Identity alone does not authorize stale cleanup.
-					if (owner === generation && cache.get(model.provider)?.identity === auth.identity) cache.delete(model.provider);
+				if (owner !== generation || current?.identity !== auth.identity) {
+					const cached = cache.get(model.provider);
+					if (owner === generation && cached?.identity === auth.identity) discard(ctx, model, cached);
 					throw new DOMException("Account or session changed", "AbortError");
 				}
 				const value: Cached = { identity: auth.identity, fetchedAt: Date.now(), report: result };
@@ -146,7 +155,7 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 		const model = ctx.model, owner = generation;
 		if (!canPoll(ctx) || !model || !supported(model.provider)) return;
 		const config = readConfig(ctx);
-		if (!config.enabled) { if (active) stop(ctx); return; }
+		if (!config.enabled || !configured(model.provider, config)) { if (active) stop(ctx); return; }
 		// Enabling the extension at runtime starts polling even without a
 		// session/model event; start() schedules from the current interval.
 		if (!active) { start(ctx); return; }
@@ -192,7 +201,7 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 		stop(ctx);
 		if (!canPoll(ctx)) return;
 		const config = readConfig(ctx);
-		if (!config.enabled || !ctx.model || !supported(ctx.model.provider)) return;
+		if (!config.enabled || !ctx.model || !configured(ctx.model.provider, config)) return;
 		active = true;
 		schedule(ctx);
 		void refresh(ctx);
@@ -209,16 +218,22 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 		if (ctx.model?.provider === model.provider) ctx.ui.setStatus(STATUS_KEY, undefined);
 	}
 	pi.registerCommand("usage", {
-		description: "Show quota or balance: /usage [provider|all]",
+		description: "Show provider quota, balance, or activity: /usage [provider|all]",
 		handler: async (args, ctx) => {
 			if (!ctx.hasUI) throw new Error("/usage requires an interactive UI");
 			const selected = args.trim() || ctx.model?.provider;
 			if (!selected || (selected !== "all" && !supported(selected))) {
-				ctx.ui.notify(`Usage is available for openai-codex, ${BALANCE_PROVIDERS.join(", ")}.`, "warning");
+				ctx.ui.notify(`Usage is available for openai-codex, ${BALANCE_PROVIDERS.join(", ")}, and google (opt-in).`, "warning");
+				return;
+			}
+			const config = readConfig(ctx);
+			if (selected === GEMINI_PROVIDER && !config.geminiUsage) {
+				if (ctx.model?.provider === GEMINI_PROVIDER) stop(ctx);
+				ctx.ui.notify(GEMINI_SETUP, "warning");
 				return;
 			}
 			const providers = selected === "all"
-				? [...new Set([ctx.model?.provider, ...ctx.modelRegistry.getAvailable().map(model => model.provider)])].filter((provider): provider is string => Boolean(provider && supported(provider)))
+				? [...new Set([ctx.model?.provider, ...ctx.modelRegistry.getAvailable().map(model => model.provider)])].filter((provider): provider is string => Boolean(provider && configured(provider, config)))
 				: [selected];
 			const owner = generation;
 			if (!providers.length) { ctx.ui.notify("No supported authenticated providers configured", "warning"); return; }
