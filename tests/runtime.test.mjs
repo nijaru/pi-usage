@@ -15,66 +15,18 @@ async function waitFor(predicate,timeoutMs=2500){
 const token=account=>`e30.${Buffer.from(JSON.stringify({'https://api.openai.com/auth':{chatgpt_account_id:account}})).toString('base64url')}.signature`;
 const deepseek={provider:'deepseek',id:'flash',baseUrl:'https://api.deepseek.com'};
 const codex={provider:'openai-codex',id:'gpt',baseUrl:'https://chatgpt.com/backend-api/codex'};
-const google={provider:'google',api:'google-generative-ai',id:'gemini',baseUrl:'https://generativelanguage.googleapis.com/v1beta'};
-const geminiKey='fake_google_inference_key';
-const geminiUsage={gcloudAccount:'reader@example.com'};
-function fixture(t, models=[deepseek], queryGemini) {
+function fixture(t, models=[deepseek]) {
   const hooks=new Map(),commands=new Map(),statuses=[],notifications=[],notificationTypes=[];
   let key='key-a';
   const ctx={model:models[0],mode:'tui',hasUI:true,cwd:'/tmp',isProjectTrusted:()=>true,ui:{setStatus:(_key,value)=>statuses.push(value),notify:(value,type)=>{notifications.push(value);notificationTypes.push(type);}},modelRegistry:{getAvailable:()=>models,getApiKeyAndHeaders:async(model)=>({ok:true,apiKey:model.provider==='openai-codex'?token(key):key})}};
   const pi={on:(key,callback)=>hooks.set(key,callback),registerCommand:(key,command)=>commands.set(key,command)};
   let config={enabled:true,pollIntervalMs:60000,requestTimeoutMs:10000,usageUrl:DEFAULT_USAGE_URL};
-  registerUsage(pi,()=>config,queryGemini);
+  registerUsage(pi,()=>config);
   const old=globalThis.fetch;
   t.after(async()=>{await hooks.get('session_shutdown')({},ctx);globalThis.fetch=old;});
   return {ctx,hooks,commands,statuses,notifications,notificationTypes,key:value=>{key=value;},config:value=>{config={...config,...value};}};
 }
 const balance=(value='12.00')=>Response.json({is_available:true,balance_infos:[{currency:'USD',total_balance:value}]});
-
-test('Gemini reporting is opt-in and supports active polling and /usage all',async t=>{
-  let calls=0;
-  const f=fixture(t,[google],async(key,binding)=>{
-    calls++;
-    assert.equal(key,geminiKey);
-    assert.deepEqual(binding,geminiUsage);
-    return {provider:'google',kind:'usage',amounts:[],lines:[],status:'gemini key 24h 42 req',capturedAt:Date.now()};
-  });
-  f.key(geminiKey);
-  await f.hooks.get('session_start')({},f.ctx);
-  await f.commands.get('usage').handler('all',f.ctx);
-  assert.equal(calls,0);
-  await f.commands.get('usage').handler('google',f.ctx);
-  assert.match(f.notifications.at(-1),/user pi-usage\.json/);
-  f.config({geminiUsage});
-  await f.hooks.get('agent_settled')({},f.ctx);
-  assert.equal(await waitFor(()=>f.statuses.at(-1)==='· gemini key 24h 42 req'),true);
-  assert.equal(calls,1);
-  await f.commands.get('usage').handler('all',f.ctx);
-  assert.equal(calls,2);
-  assert.match(f.notifications.at(-1),/^gemini key 24h 42 req/);
-  f.config({geminiUsage:undefined});
-  await f.hooks.get('agent_settled')({},f.ctx);
-  assert.equal(f.statuses.at(-1),undefined);
-});
-for (const change of ['key','account','disabled reporting']) test(`Gemini clears old counts after changing ${change} during a refresh`,async t=>{
-  let release, calls=0;
-  const report={provider:'google',kind:'usage',amounts:[],lines:[],status:'gemini key 24h 24 req',capturedAt:Date.now()};
-  const f=fixture(t,[google],()=>++calls===1?Promise.resolve(report):new Promise(resolve=>{release=resolve;}));
-  f.key(geminiKey);
-  f.config({geminiUsage});
-  await f.commands.get('usage').handler('google',f.ctx);
-  assert.equal(f.statuses.at(-1),'· gemini key 24h 24 req');
-  const command=f.commands.get('usage').handler('google',f.ctx);
-  assert.equal(await waitFor(()=>!!release),true);
-  if(change==='key') f.key('another_fake_google_key');
-  else if(change==='account') f.config({geminiUsage:{gcloudAccount:'other@example.com'}});
-  else f.config({geminiUsage:undefined});
-  release({...report,status:'gemini key 24h 42 req'});
-  await command;
-  assert.equal(f.statuses.at(-1),undefined);
-  assert.equal(f.statuses.some(x=>x?.includes('42 req')),false);
-  assert.equal(f.notifications.some(x=>x.includes('42 req')),false);
-});
 
 test('active DeepSeek balance appears without changing inference requests',async t=>{
   const f=fixture(t);let calls=0;globalThis.fetch=async()=>{calls++;return balance();};
