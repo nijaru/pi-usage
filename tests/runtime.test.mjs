@@ -331,14 +331,41 @@ test('a configured proxy cannot send its credential to an official billing endpo
   await f.commands.get('usage').handler('',f.ctx);assert.equal(calls,0);assert.match(f.notifications.at(-1),/official endpoint/);
 });
 
-test('timer refreshes between turns and stops after shutdown', async t => {
-  const f=fixture(t);f.config({pollIntervalMs:1000});let calls=0;
-  globalThis.fetch=async()=>{calls++;return balance();};
-  await f.hooks.get('session_start')({},f.ctx);await tick();assert.equal(calls,1);
-  assert.equal(await waitFor(()=>calls>=2),true);
-  await f.hooks.get('session_shutdown')({},f.ctx);const finished=calls;
-  await f.hooks.get('agent_settled')({}, {...f.ctx,hasUI:false});assert.equal(calls,finished);
-});
+for (const [scenario, elapsed] of [['slow initial response', 800], ['cached turn near expiry', 0], ['manual refresh', 30000]]) {
+  test(`polls once when the displayed balance expires after ${scenario}`, async t => {
+    const f = fixture(t);
+    t.mock.timers.enable({apis:['setTimeout', 'Date'], now:Date.now()});
+    const drain = () => new Promise(resolve => setImmediate(resolve));
+    let calls = 0, release;
+    globalThis.fetch = async () => {
+      if (++calls === 1 && scenario === 'slow initial response') await new Promise(resolve => { release = resolve; });
+      return balance();
+    };
+    await f.hooks.get('session_start')({}, f.ctx); await drain();
+    if (scenario === 'slow initial response') {
+      t.mock.timers.tick(elapsed);
+      release(); await drain();
+    } else if (scenario === 'manual refresh') {
+      t.mock.timers.tick(elapsed);
+      await f.commands.get('usage').handler('', f.ctx);
+    }
+    const initial = scenario === 'manual refresh' ? 2 : 1;
+    // Let the original timer run at its real deadline before the new expiry.
+    if (elapsed) {
+      t.mock.timers.tick(60000 - elapsed); await drain();
+      t.mock.timers.tick(elapsed - 1); await drain();
+    } else {
+      t.mock.timers.tick(59999); await drain();
+      f.hooks.get('agent_settled')({}, f.ctx); await drain();
+    }
+    assert.equal(calls, initial);
+    t.mock.timers.tick(1); await drain();
+    assert.equal(calls, initial + 1);
+    await f.hooks.get('session_shutdown')({}, f.ctx);
+    t.mock.timers.tick(120000); await drain();
+    assert.equal(calls, initial + 1);
+  });
+}
 
 test('transient failure marks an existing value stale rather than presenting a fresh balance', async t => {
   const f=fixture(t);f.config({pollIntervalMs:10});let fail=false;

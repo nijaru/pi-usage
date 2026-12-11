@@ -87,7 +87,7 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 		return { token: resolved.token, creditsKey, config, identity: fingerprint(`${resolved.fingerprint}\0${model.baseUrl}\0${auth.baseUrl ?? model.baseUrl}\0${creditsKey ?? ""}`) };
 	}
 
-	async function query(ctx: ExtensionContext, model: PiModel, force = false, preAuth?: Credential): Promise<Cached> {
+	async function query(ctx: ExtensionContext, model: PiModel, preAuth?: Credential): Promise<Cached> {
 		const owner = generation;
 		const auth = preAuth ?? await credential(ctx, model);
 		const config = auth.config;
@@ -97,7 +97,6 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 			cache.delete(model.provider);
 			if (ctx.model?.provider === model.provider) ctx.ui.setStatus(STATUS_KEY, undefined);
 		}
-		if (!force && previous?.identity === auth.identity && Date.now() - previous.fetchedAt < config.pollIntervalMs) return previous;
 		const pending = requests.get(model.provider);
 		if (pending?.identity === auth.identity) return pending.promise;
 		pending?.controller.abort();
@@ -154,13 +153,21 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 			// Back off failures between frequent tool/assistant turns, but still check account identity.
 			const auth = await credential(ctx, model);
 			if (owner !== generation) return;
-			const cached = cache.get(model.provider);
-			if (cached && cached.identity !== auth.identity) { cache.delete(model.provider); ctx.ui.setStatus(STATUS_KEY, undefined); }
-			const key = auth.identity;
-			if (Date.now() - (lastAttempt.get(key) ?? 0) < Math.min(5000, config.pollIntervalMs)) return;
-			lastAttempt.set(key, Date.now());
-			if (lastAttempt.size > 32) lastAttempt.delete(lastAttempt.keys().next().value!);
-			const value = await query(ctx, model, false, auth);
+			let value = cache.get(model.provider);
+			if (value && value.identity !== auth.identity) {
+				cache.delete(model.provider);
+				ctx.ui.setStatus(STATUS_KEY, undefined);
+				value = undefined;
+			}
+			const now = Date.now();
+			// A cache hit can update countdowns, but must not throttle the next poll.
+			if (!value || now - value.fetchedAt >= auth.config.pollIntervalMs) {
+				const last = lastAttempt.get(auth.identity);
+				if (last !== undefined && now - last < Math.min(5000, auth.config.pollIntervalMs)) return;
+				lastAttempt.set(auth.identity, now);
+				if (lastAttempt.size > 32) lastAttempt.delete(lastAttempt.keys().next().value!);
+				value = await query(ctx, model, auth);
+			}
 			if (owner === generation && ctx.model?.provider === model.provider && ctx.model?.id === model.id) ctx.ui.setStatus(STATUS_KEY, display(status(value.report, value.stale)));
 		} catch (error) {
 			if (owner !== generation) return;
@@ -178,14 +185,19 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 		if (timer) clearTimeout(timer);
 		timer = undefined;
 		if (!active) return;
-		const config = readConfig(ctx), owner = generation;
+		const { pollIntervalMs } = readConfig(ctx), owner = generation;
+		// A slow response or /usage can move expiry past the existing timer.
+		// Wait only the remaining lifetime, not another full polling interval.
+		const cached = ctx.model && cache.get(ctx.model.provider);
+		const age = cached && !cached.stale ? Date.now() - cached.fetchedAt : 0;
+		const delay = age > 0 && age < pollIntervalMs ? pollIntervalMs - age : pollIntervalMs;
 		timer = setTimeout(async () => {
 			if (owner !== generation) return;
 			await refresh(ctx);
 			// A model/session replacement may have installed a new polling loop
 			// while authentication was pending. Never replace that loop with ours.
 			if (owner === generation) schedule(ctx);
-		}, config.pollIntervalMs);
+		}, delay);
 		timer.unref?.();
 	}
 	function start(ctx: ExtensionContext): void {
@@ -229,7 +241,7 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 					if (!model) { ctx.ui.notify(`${provider}: no authenticated model configured`, "warning"); continue; }
 					let value: Cached | undefined;
 					try {
-						value = await query(ctx, model, true);
+						value = await query(ctx, model);
 						const current = choose(ctx, provider);
 						if (!current || current.id !== model.id || (await credential(ctx, current)).identity !== value.identity) {
 							throw new DOMException("Account or authentication changed", "AbortError");
