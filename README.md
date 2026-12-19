@@ -1,6 +1,6 @@
 # pi-usage
 
-Show the active provider's quota, balance, allowance, or spend in Pi without opening its billing website. Codex keeps the existing compact footer for accounts that expose five-hour and weekly windows:
+Check your provider’s remaining quota, balance, or spend with `/usage` in Pi. For Codex accounts with five-hour and weekly limits, the footer shows the percentage remaining and time until each reset:
 
 ```text
 5h 82% ↻1h42m · wk 64% ↻3d6h
