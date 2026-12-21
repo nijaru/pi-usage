@@ -18,7 +18,7 @@ interface Refresh {
 	joinable: boolean;
 	done?: Promise<void>;
 }
-interface ProviderState { latest: number; value?: Cached; request?: Refresh; }
+interface ProviderState { latest: number; latestExplicit: number; value?: Cached; request?: Refresh; }
 const errorMessage = (provider: string, error: unknown) => `${provider}: ${error instanceof Error ? error.message : "usage unavailable"}`;
 const supported = (provider: string) => provider === "openai-codex" || isBalanceProvider(provider);
 // RPC clients can have a UI too, but background polling belongs to the interactive TUI.
@@ -156,32 +156,42 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 		const { provider } = model;
 		let state = states.get(provider);
 		if (!state) {
-			state = { latest: 0 };
+			state = { latest: 0, latestExplicit: 0 };
 			states.set(provider, state);
 		}
-		// Auth resolutions can finish out of order. A late lookup must not
-		// invalidate a newer request, even for the same account.
+		// Polls supersede older polls, but only a newer command can retire a
+		// command outright. A late command must still match the poll's account.
 		const lookup = ++sequence;
-		let auth: Credential;
-		try {
-			auth = await credential(ctx, model);
-		} catch (error) {
-			if (states.get(provider) !== state || lookup < state.latest) return;
-			state.latest = lookup;
-			state.request?.controller.abort();
+		let auth: Credential | undefined, failure: unknown;
+		try { auth = await credential(ctx, model); }
+		catch (error) { failure = error; }
+		if (states.get(provider) !== state || lookup < (explicit ? state.latestExplicit : state.latest)) return;
+		if (explicit) state.latestExplicit = lookup;
+		if (lookup < state.latest) {
+			if (!auth || auth.identity !== (state.request?.identity ?? state.value?.identity)) {
+				ctx.ui.notify(errorMessage(provider, failure ?? new Error("Account changed")), "error");
+				return;
+			}
+		} else state.latest = lookup;
+
+		const cancel = (error: unknown) => {
+			const pending = state.request;
+			if (!pending) return;
 			state.request = undefined;
-			publish(ctx, model, state, undefined, !(error instanceof Error && error.name === "AbortError"));
-			if (explicit) ctx.ui.notify(errorMessage(provider, error), "error");
+			pending.controller.abort();
+			if (!explicit) for (const ui of pending.commands) ui.notify(errorMessage(provider, error), "error");
+		};
+		if (!auth) {
+			cancel(failure);
+			publish(ctx, model, state, undefined, !(failure instanceof Error && failure.name === "AbortError"));
+			if (explicit) ctx.ui.notify(errorMessage(provider, failure), "error");
 			return;
 		}
-		if (states.get(provider) !== state || lookup < state.latest) return;
-		state.latest = lookup;
 		if (state.value && state.value.identity !== auth.identity) publish(ctx, model, state, undefined);
 		const pending = state.request;
 		if (pending && pending.identity !== auth.identity) {
-			pending.controller.abort();
-			state.request = undefined;
-		} else if (pending?.joinable) {
+			cancel(new Error("Account changed"));
+		} else if (pending && (!explicit || pending.joinable)) {
 			if (explicit) pending.commands.push(ctx.ui);
 			return pending.done;
 		}

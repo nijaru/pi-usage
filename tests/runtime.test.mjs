@@ -147,6 +147,38 @@ test('/usage joins an automatic request and publishes its result once', async t 
   assert.deepEqual(f.notificationTypes, ['info']);
 });
 
+for (const phase of ['initial', 'final']) for (const switched of [false, true]) {
+  test(`poll during /usage ${phase} auth ${switched ? 'rejects the old account' : 'preserves the report'}`, async t => {
+    const f = fixture(t);
+    t.mock.timers.enable({apis:['setTimeout', 'Date'], now:Date.now()});
+    const drain = () => new Promise(resolve => setImmediate(resolve));
+    f.config({requestTimeoutMs:90000});
+    let calls = 0, lookups = 0, release;
+    globalThis.fetch = async () => balance(`${++calls}0.00`);
+    await f.hooks.get('session_start')({}, f.ctx); await drain();
+    const resolveAuth = f.ctx.modelRegistry.getApiKeyAndHeaders;
+    f.ctx.modelRegistry.getApiKeyAndHeaders = async model => {
+      const auth = await resolveAuth(model);
+      if (++lookups === (phase === 'initial' ? 1 : 3)) await new Promise(resolve => { release = resolve; });
+      return auth;
+    };
+    const command = f.commands.get('usage').handler('', f.ctx); await drain();
+    assert.equal(typeof release, 'function');
+    if (switched) f.key('key-b');
+    // Initial auth overlaps a cache hit; final auth overlaps an expired cache.
+    if (phase === 'initial') f.hooks.get('agent_settled')({}, f.ctx);
+    else t.mock.timers.tick(60000);
+    await drain();
+    release(); await command; await drain();
+    const expected = switched && phase === 'final' ? 3 : 2;
+    assert.equal(calls, expected);
+    assert.equal(f.statuses.at(-1), `· deepseek $${expected}0.00`);
+    assert.deepEqual(f.notificationTypes, [switched ? 'error' : 'info']);
+    if (switched) assert.doesNotMatch(f.notifications[0], /\$/);
+    else assert.match(f.notifications[0], /20\.00/);
+  });
+}
+
 test('a late initial auth lookup cannot retire a newer account refresh', async t => {
   const f = fixture(t);
   let release, calls = 0;
@@ -163,6 +195,25 @@ test('a late initial auth lookup cannot retire a newer account refresh', async t
   release(); await tick();
   assert.equal(calls, 1);
   assert.equal(f.statuses.at(-1), '· deepseek $22.00');
+});
+
+test('a newer /usage supersedes stalled initial auth even after a same-account poll', async t => {
+  const f = fixture(t);
+  const usage = () => f.commands.get('usage').handler('', f.ctx);
+  let release, calls = 0;
+  globalThis.fetch = async () => balance(`${++calls}0.00`);
+  await f.hooks.get('session_start')({}, f.ctx); await tick();
+  f.ctx.modelRegistry.getApiKeyAndHeaders = async () => {
+    if (!release) await new Promise(resolve => { release = resolve; });
+    return {ok:true, apiKey:'key-a'};
+  };
+  const older = usage(); await tick();
+  await usage();
+  f.hooks.get('agent_settled')({}, f.ctx); await tick();
+  release(); await older;
+  assert.equal(calls, 2);
+  assert.deepEqual(f.notificationTypes, ['info']);
+  assert.match(f.notifications[0], /20\.00/);
 });
 
 test('an older /usage final auth failure cannot discard a newer same-account report', async t => {
