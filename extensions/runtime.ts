@@ -11,6 +11,15 @@ type PiModel = NonNullable<ExtensionContext["model"]>;
 type Report = { codex: CodexUsage } | { balance: ProviderReport };
 interface Cached { identity: string; fetchedAt: number; report: Report; stale?: boolean; }
 interface Credential { identity: string; token: string; accountId?: string; creditsKey?: string; config: ResolvedUsageConfig; }
+interface Refresh {
+	identity: string;
+	controller: AbortController;
+	commands: ExtensionContext["ui"][];
+	joinable: boolean;
+	done?: Promise<void>;
+}
+interface ProviderState { latest: number; value?: Cached; request?: Refresh; }
+const errorMessage = (provider: string, error: unknown) => `${provider}: ${error instanceof Error ? error.message : "usage unavailable"}`;
 const supported = (provider: string) => provider === "openai-codex" || isBalanceProvider(provider);
 // RPC clients can have a UI too, but background polling belongs to the interactive TUI.
 const canPoll = (ctx: ExtensionContext) => ctx.mode === "tui" && ctx.hasUI;
@@ -40,9 +49,8 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 	let generation = 0;
 	let active = false;
 	let timer: ReturnType<typeof setTimeout> | undefined;
-	const cache = new Map<string, Cached>();
-	const requests = new Map<string, { identity: string; controller: AbortController; promise: Promise<Cached> }>();
-	const controllers = new Set<AbortController>();
+	let sequence = 0;
+	const states = new Map<string, ProviderState>();
 	const lastAttempt = new Map<string, number>();
 
 	function stop(ctx: ExtensionContext): void {
@@ -50,8 +58,8 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 		generation++;
 		if (timer) clearTimeout(timer);
 		timer = undefined;
-		for (const controller of controllers) controller.abort();
-		controllers.clear(); requests.clear(); cache.clear(); lastAttempt.clear();
+		for (const state of states.values()) state.request?.controller.abort();
+		states.clear(); lastAttempt.clear();
 		ctx.ui.setStatus(STATUS_KEY, undefined);
 	}
 	async function credential(ctx: ExtensionContext, model: PiModel): Promise<Credential> {
@@ -87,98 +95,122 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 		return { token: resolved.token, creditsKey, config, identity: fingerprint(`${resolved.fingerprint}\0${model.baseUrl}\0${auth.baseUrl ?? model.baseUrl}\0${creditsKey ?? ""}`) };
 	}
 
-	async function query(ctx: ExtensionContext, model: PiModel, preAuth?: Credential): Promise<Cached> {
-		const owner = generation;
-		const auth = preAuth ?? await credential(ctx, model);
-		const config = auth.config;
-		if (owner !== generation) throw new DOMException("Session changed", "AbortError");
-		const previous = cache.get(model.provider);
-		if (previous && previous.identity !== auth.identity) {
-			cache.delete(model.provider);
-			if (ctx.model?.provider === model.provider) ctx.ui.setStatus(STATUS_KEY, undefined);
-		}
-		const pending = requests.get(model.provider);
-		if (pending?.identity === auth.identity) return pending.promise;
-		pending?.controller.abort();
-		const controller = new AbortController();
-		controllers.add(controller);
+	function publish(ctx: ExtensionContext, model: PiModel, state: ProviderState, value?: Cached, unavailable = false): void {
+		state.value = value;
+		if (ctx.model?.provider !== model.provider || ctx.model.id !== model.id) return;
+		const text = value ? status(value.report, value.stale) : unavailable ? `${model.provider} usage unavailable` : "";
+		ctx.ui.setStatus(STATUS_KEY, display(text));
+	}
+
+	async function runRequest(ctx: ExtensionContext, model: PiModel, state: ProviderState, request: Refresh, auth: Credential): Promise<void> {
+		const { provider } = model, { config } = auth, { controller } = request;
 		const timeout = setTimeout(() => controller.abort(new Error("Usage request timed out")), config.requestTimeoutMs);
-		const promise = (async (): Promise<Cached> => {
+		const owns = () => states.get(provider) === state && state.request === request;
+		const notify = (message: string, type: "info" | "error") => {
+			for (const ui of request.commands) ui.notify(message, type);
+		};
+		try {
+			let report: Report | undefined, failure: unknown;
 			try {
-				let result: Report;
-				if (model.provider === "openai-codex") {
-					result = { codex: await fetchCodexUsage({ accessToken: auth.token, accountId: auth.accountId!, usageUrl: config.usageUrl, timeoutMs: config.requestTimeoutMs, signal: controller.signal }) };
+				if (provider === "openai-codex") {
+					report = { codex: await fetchCodexUsage({ accessToken: auth.token, accountId: auth.accountId!, usageUrl: config.usageUrl, timeoutMs: config.requestTimeoutMs, signal: controller.signal }) };
 				} else {
-					result = { balance: await fetchBalance({ provider: model.provider, model, token: auth.token, fingerprint: auth.identity }, controller.signal, undefined, auth.creditsKey) };
+					report = { balance: await fetchBalance({ provider, model, token: auth.token, fingerprint: auth.identity }, controller.signal, undefined, auth.creditsKey) };
 				}
-				controller.signal.throwIfAborted();
-				const current = await credential(ctx, model);
-				// Revalidation is asynchronous too: the deadline or a newer request
-				// may have retired this result while authentication was pending.
-				controller.signal.throwIfAborted();
-				if (owner !== generation || current.identity !== auth.identity) {
-					// The same account may already have a fresh result in a newer
-					// session. Identity alone does not authorize stale cleanup.
-					if (owner === generation && cache.get(model.provider)?.identity === auth.identity) cache.delete(model.provider);
-					throw new DOMException("Account or session changed", "AbortError");
-				}
-				const value: Cached = { identity: auth.identity, fetchedAt: Date.now(), report: result };
-				cache.set(model.provider, value);
-				if (cache.size > 32) cache.delete(cache.keys().next().value!);
-				return value;
 			} catch (error) {
-				if (owner === generation && requests.get(model.provider)?.controller === controller && cache.get(model.provider)?.identity === auth.identity) {
-					const value = cache.get(model.provider)!;
-					value.stale = true;
-				}
-				throw error;
-			} finally {
-				clearTimeout(timeout); controllers.delete(controller);
-				if (requests.get(model.provider)?.controller === controller) requests.delete(model.provider);
+				failure = error;
 			}
-		})();
-		requests.set(model.provider, { identity: auth.identity, controller, promise });
-		return promise;
+			// A retry can supersede us while we validate either a report or a
+			// stale fallback. Only the request still in this slot may publish.
+			if (!owns()) return;
+			if (!report) request.joinable = false;
+			const current = await credential(ctx, model);
+			if (!owns()) return;
+			if (current.identity !== auth.identity) throw new DOMException("Account changed", "AbortError");
+			request.joinable = false;
+			if (report && request.commands.length && !controller.signal.aborted) {
+				// Explicit reports need a final check immediately before notification.
+				const final = await credential(ctx, model);
+				if (!owns()) return;
+				if (final.identity !== auth.identity) throw new DOMException("Account changed", "AbortError");
+			}
+			if (!report || controller.signal.aborted) {
+				const value = state.value;
+				publish(ctx, model, state, value && { ...value, stale: true }, true);
+				notify(errorMessage(provider, failure ?? controller.signal.reason), "error");
+				return;
+			}
+			publish(ctx, model, state, { identity: auth.identity, fetchedAt: Date.now(), report });
+			if (request.commands.length) notify("codex" in report ? `Codex usage: ${status(report)}` : formatBalanceReport(report.balance), "info");
+		} catch (error) {
+			if (!owns()) return;
+			publish(ctx, model, state, undefined);
+			notify(errorMessage(provider, error), "error");
+		} finally {
+			clearTimeout(timeout);
+			if (owns()) state.request = undefined;
+		}
+	}
+
+	async function refreshProvider(ctx: ExtensionContext, model: PiModel, explicit: boolean): Promise<void> {
+		const { provider } = model;
+		let state = states.get(provider);
+		if (!state) {
+			state = { latest: 0 };
+			states.set(provider, state);
+		}
+		// Auth resolutions can finish out of order. A late lookup must not
+		// invalidate a newer request, even for the same account.
+		const lookup = ++sequence;
+		let auth: Credential;
+		try {
+			auth = await credential(ctx, model);
+		} catch (error) {
+			if (states.get(provider) !== state || lookup < state.latest) return;
+			state.latest = lookup;
+			state.request?.controller.abort();
+			state.request = undefined;
+			publish(ctx, model, state, undefined, !(error instanceof Error && error.name === "AbortError"));
+			if (explicit) ctx.ui.notify(errorMessage(provider, error), "error");
+			return;
+		}
+		if (states.get(provider) !== state || lookup < state.latest) return;
+		state.latest = lookup;
+		if (state.value && state.value.identity !== auth.identity) publish(ctx, model, state, undefined);
+		const pending = state.request;
+		if (pending && pending.identity !== auth.identity) {
+			pending.controller.abort();
+			state.request = undefined;
+		} else if (pending?.joinable) {
+			if (explicit) pending.commands.push(ctx.ui);
+			return pending.done;
+		}
+		const now = Date.now();
+		if (!explicit) {
+			const { pollIntervalMs } = auth.config;
+			if (state.value && now - state.value.fetchedAt < pollIntervalMs) {
+				publish(ctx, model, state, state.value);
+				return;
+			}
+			const last = lastAttempt.get(auth.identity);
+			if (last !== undefined && now - last < Math.min(5000, pollIntervalMs)) return;
+			lastAttempt.set(auth.identity, now);
+			if (lastAttempt.size > 32) lastAttempt.delete(lastAttempt.keys().next().value!);
+		}
+		const request: Refresh = {
+			identity: auth.identity, controller: new AbortController(), commands: explicit ? [ctx.ui] : [], joinable: true,
+		};
+		state.request = request;
+		request.done = runRequest(ctx, model, state, request, auth);
+		return request.done;
 	}
 
 	async function refresh(ctx: ExtensionContext): Promise<void> {
-		const model = ctx.model, owner = generation;
+		const model = ctx.model;
 		if (!canPoll(ctx) || !model || !supported(model.provider)) return;
-		const config = readConfig(ctx);
-		if (!config.enabled) { if (active) stop(ctx); return; }
-		// Enabling the extension at runtime starts polling even without a
-		// session/model event; start() schedules from the current interval.
+		if (!readConfig(ctx).enabled) { if (active) stop(ctx); return; }
 		if (!active) { start(ctx); return; }
-		try {
-			// Back off failures between frequent tool/assistant turns, but still check account identity.
-			const auth = await credential(ctx, model);
-			if (owner !== generation) return;
-			let value = cache.get(model.provider);
-			if (value && value.identity !== auth.identity) {
-				cache.delete(model.provider);
-				ctx.ui.setStatus(STATUS_KEY, undefined);
-				value = undefined;
-			}
-			const now = Date.now();
-			// A cache hit can update countdowns, but must not throttle the next poll.
-			if (!value || now - value.fetchedAt >= auth.config.pollIntervalMs) {
-				const last = lastAttempt.get(auth.identity);
-				if (last !== undefined && now - last < Math.min(5000, auth.config.pollIntervalMs)) return;
-				lastAttempt.set(auth.identity, now);
-				if (lastAttempt.size > 32) lastAttempt.delete(lastAttempt.keys().next().value!);
-				value = await query(ctx, model, auth);
-			}
-			if (owner === generation && ctx.model?.provider === model.provider && ctx.model?.id === model.id) ctx.ui.setStatus(STATUS_KEY, display(status(value.report, value.stale)));
-		} catch (error) {
-			if (owner !== generation) return;
-			const cancelled = error instanceof Error && error.name === "AbortError";
-			const value = cache.get(model.provider);
-			// Recheck identity even on failures; a stale display must never belong to another account.
-			let same = false;
-			try { same = value?.identity === (await credential(ctx, model)).identity; } catch { /* Unavailable auth clears old values. */ }
-			if (owner !== generation) return;
-			ctx.ui.setStatus(STATUS_KEY, value && same ? display(status(value.report, value.stale || !cancelled)) : cancelled ? undefined : display(`${model.provider} usage unavailable`));
-		}
+		await refreshProvider(ctx, model, false);
 	}
 	/** Reschedule from the current config after every refresh. */
 	function schedule(ctx: ExtensionContext): void {
@@ -188,7 +220,7 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 		const { pollIntervalMs } = readConfig(ctx), owner = generation;
 		// A slow response or /usage can move expiry past the existing timer.
 		// Wait only the remaining lifetime, not another full polling interval.
-		const cached = ctx.model && cache.get(ctx.model.provider);
+		const cached = ctx.model && states.get(ctx.model.provider)?.value;
 		const age = cached && !cached.stale ? Date.now() - cached.fetchedAt : 0;
 		const delay = age > 0 && age < pollIntervalMs ? pollIntervalMs - age : pollIntervalMs;
 		timer = setTimeout(async () => {
@@ -213,13 +245,6 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 		if (ctx.model?.provider === provider) return ctx.model;
 		return ctx.modelRegistry.getAvailable().find(model => model.provider === provider);
 	}
-	function discard(ctx: ExtensionContext, model: PiModel, value: Cached): void {
-		const cached = cache.get(model.provider);
-		// A concurrent refresh may already own a newer account's value.
-		if (cached && cached.identity !== value.identity) return;
-		cache.delete(model.provider);
-		if (ctx.model?.provider === model.provider) ctx.ui.setStatus(STATUS_KEY, undefined);
-	}
 	pi.registerCommand("usage", {
 		description: "Show quota or balance: /usage [provider|all]",
 		handler: async (args, ctx) => {
@@ -239,33 +264,18 @@ export function registerUsage(pi: ExtensionAPI, readConfig: (ctx: ExtensionConte
 				while (next < providers.length && owner === generation) {
 					const provider = providers[next++], model = choose(ctx, provider);
 					if (!model) { ctx.ui.notify(`${provider}: no authenticated model configured`, "warning"); continue; }
-					let value: Cached | undefined;
-					try {
-						value = await query(ctx, model);
-						const current = choose(ctx, provider);
-						if (!current || current.id !== model.id || (await credential(ctx, current)).identity !== value.identity) {
-							throw new DOMException("Account or authentication changed", "AbortError");
-						}
-						if (owner !== generation) return;
-						// Publish immediately after this account's validation. Holding a
-						// validated report behind another provider's async work is unsafe.
-						if (ctx.model?.provider === model.provider && ctx.model?.id === model.id) ctx.ui.setStatus(STATUS_KEY, display(status(value.report)));
-						ctx.ui.notify("codex" in value.report ? `Codex usage: ${status(value.report)}` : formatBalanceReport(value.report.balance), "info");
-					} catch (error) {
-						if (owner !== generation) return;
-						if (value) discard(ctx, model, value);
-						ctx.ui.notify(`${provider}: ${error instanceof Error ? error.message : "usage unavailable"}`, "error");
-					}
+					await refreshProvider(ctx, model, true);
 				}
 			}));
 			// The active footer may predate a slower report. Clear a changed account
 			// without repeating any billing request or touching a newer cached value.
 			if (owner !== generation || selected !== "all" || !ctx.model) return;
-			const model = ctx.model, value = cache.get(model.provider);
-			if (!value) return;
+			const model = ctx.model, state = states.get(model.provider);
+			const value = state?.value;
+			if (!state || !value) return;
 			let same = false;
 			try { same = (await credential(ctx, model)).identity === value.identity; } catch { /* Missing auth invalidates the old footer too. */ }
-			if (owner === generation && !same) discard(ctx, model, value);
+			if (owner === generation && state.value === value && !same) publish(ctx, model, state, undefined);
 		},
 	});
 	pi.on("session_start", async (_event, ctx) => { start(ctx); });

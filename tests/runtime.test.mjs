@@ -64,6 +64,128 @@ for (const scenario of [
   }
 });
 
+for (const result of ['success', 'failure']) test(`/usage clears the previous balance on an account switch during ${result}`, async t => {
+  const f = fixture(t);
+  const usage = () => f.commands.get('usage').handler('', f.ctx);
+  globalThis.fetch = async () => balance();
+  await usage();
+  assert.equal(f.statuses.at(-1), '· deepseek $12.00');
+  globalThis.fetch = async () => {
+    f.key('key-b');
+    return result === 'success' ? balance('99.00') : new Response('', {status:503});
+  };
+  await usage();
+  assert.equal(f.statuses.at(-1), undefined);
+  assert.deepEqual(f.notificationTypes, ['info', 'error']);
+  assert.doesNotMatch(f.notifications.at(-1), /99\.00|12\.00/);
+
+  // Switching back must not resurrect a discarded cache entry on failure.
+  f.key('key-a');
+  globalThis.fetch = async () => new Response('', {status:503});
+  await usage();
+  assert.equal(f.statuses.at(-1), '· deepseek usage unavailable');
+});
+
+test('/usage failure marks the cached footer stale until a successful refresh', async t => {
+  const f = fixture(t);
+  const usage = () => f.commands.get('usage').handler('', f.ctx);
+  globalThis.fetch = async () => balance();
+  await f.hooks.get('session_start')({}, f.ctx); await tick();
+  globalThis.fetch = async () => new Response('SECRET', {status:503});
+  await usage();
+  assert.equal(f.statuses.at(-1), '· stale · deepseek $12.00');
+  assert.match(f.notifications.at(-1), /503/);
+  assert.doesNotMatch(f.notifications.at(-1), /SECRET/);
+  f.hooks.get('agent_settled')({}, f.ctx); await tick();
+  assert.equal(f.statuses.at(-1), '· stale · deepseek $12.00');
+  globalThis.fetch = async () => balance('22.00');
+  await usage();
+  assert.equal(f.statuses.at(-1), '· deepseek $22.00');
+});
+
+for (const source of ['automatic', 'explicit']) test(`late ${source} failure cannot mark a newer same-account balance stale`, async t => {
+  const f = fixture(t);
+  const usage = () => f.commands.get('usage').handler('', f.ctx);
+  t.mock.timers.enable({apis:['setTimeout', 'Date'], now:Date.now()});
+  const drain = () => new Promise(resolve => setImmediate(resolve));
+  globalThis.fetch = async () => balance();
+  await f.hooks.get('session_start')({}, f.ctx); await drain();
+  let release, pause = false;
+  f.ctx.modelRegistry.getApiKeyAndHeaders = async () => {
+    if (pause) {
+      pause = false;
+      await new Promise(resolve => { release = resolve; });
+    }
+    return {ok:true, apiKey:'key-a'};
+  };
+  globalThis.fetch = async () => { pause = true; return new Response('', {status:503}); };
+  const pending = source === 'explicit' ? usage() : t.mock.timers.tick(60000);
+  await drain();
+  assert.equal(typeof release, 'function');
+  globalThis.fetch = async () => balance('22.00');
+  await usage();
+  assert.equal(f.statuses.at(-1), '· deepseek $22.00');
+  const published = f.statuses.length;
+  release(); await pending; await drain();
+  assert.equal(f.statuses.length, published);
+  f.hooks.get('agent_settled')({}, f.ctx); await drain();
+  assert.equal(f.statuses.at(-1), '· deepseek $22.00');
+});
+
+test('/usage joins an automatic request and publishes its result once', async t => {
+  const f = fixture(t);
+  let release, calls = 0;
+  globalThis.fetch = () => {
+    calls++;
+    return new Promise(resolve => { release = resolve; });
+  };
+  await f.hooks.get('session_start')({}, f.ctx); await tick();
+  const command = f.commands.get('usage').handler('', f.ctx); await tick();
+  assert.equal(calls, 1);
+  release(balance()); await command;
+  assert.deepEqual(f.statuses.filter(Boolean), ['· deepseek $12.00']);
+  assert.deepEqual(f.notificationTypes, ['info']);
+});
+
+test('a late initial auth lookup cannot retire a newer account refresh', async t => {
+  const f = fixture(t);
+  let release, calls = 0;
+  f.ctx.modelRegistry.getApiKeyAndHeaders = async () => {
+    if (!release) {
+      await new Promise(resolve => { release = resolve; });
+      return {ok:true, apiKey:'key-a'};
+    }
+    return {ok:true, apiKey:'key-b'};
+  };
+  globalThis.fetch = async () => { calls++; return balance('22.00'); };
+  await f.hooks.get('session_start')({}, f.ctx); await tick();
+  await f.commands.get('usage').handler('', f.ctx);
+  release(); await tick();
+  assert.equal(calls, 1);
+  assert.equal(f.statuses.at(-1), '· deepseek $22.00');
+});
+
+test('an older /usage final auth failure cannot discard a newer same-account report', async t => {
+  const f = fixture(t);
+  const usage = () => f.commands.get('usage').handler('', f.ctx);
+  let release, lookups = 0, calls = 0;
+  f.ctx.modelRegistry.getApiKeyAndHeaders = async () => {
+    if (++lookups === 3) {
+      await new Promise(resolve => { release = resolve; });
+      return {ok:false};
+    }
+    return {ok:true, apiKey:'key-a'};
+  };
+  globalThis.fetch = async () => balance(++calls === 1 ? '12.00' : '22.00');
+  const older = usage(); await tick();
+  assert.equal(typeof release, 'function');
+  await usage();
+  release(); await older;
+  assert.equal(f.statuses.at(-1), '· deepseek $22.00');
+  assert.deepEqual(f.notificationTypes, ['info']);
+  assert.match(f.notifications[0], /22\.00/);
+});
+
 test('account swap cannot publish an old in-flight balance',async t=>{
   const f=fixture(t);let release;globalThis.fetch=()=>new Promise(resolve=>{release=resolve;});
   await f.hooks.get('session_start')({},f.ctx);await tick();f.key('key-b');release(balance('99.00'));await tick();await tick();
